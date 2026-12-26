@@ -1,0 +1,31 @@
+# cooee
+
+A lightweight, low-memory Rust WebSocket, Server-Sent Events (SSE), WebRTC signaling, and async push relay built for stateless backends like PHP, Python, and Ruby.
+
+`cooee` sits behind `dropbear-httpd` or Apache 2.4, holds open client WebSocket and SSE connections in a few megabytes of RAM, authenticates clients with short-lived HMAC-SHA256 tickets, and fans out real-time chat messages, presence events, and WebRTC call signals in under 1 ms.
+
+**Current status:** Pre-1.0 (`v0.1.0`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+
+[Install](INSTALL.md) | [Benchmarks](BENCHMARKS.md) | [Testing](TESTING.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
+
+---
+
+## Why We Built It
+
+Request/response runtimes like PHP-FPM are great for web apps, but they cannot hold thousands of idle WebSocket connections without eating gigabytes of RAM. We wanted a single tiny Rust binary that handles all long-lived connections while letting our web backend stay 100% stateless:
+
+- **Sub-millisecond fan-out:** Backend apps POST a small JSON payload to `cooee` over `127.0.0.1` and `cooee` pushes it instantly to every subscribed WebSocket or SSE client.
+- **Short-lived HMAC tickets:** Clients authenticate with expiring HMAC-SHA256 tokens verified in constant time (`cooee-sec`), keeping session secrets off the wire.
+- **WebRTC signaling & presence:** Tracks online connections per user and routes `offer`, `answer`, and `ICE` candidate signals cleanly for voice and video calls.
+- **Optional async HTTP/2 FCM push:** Sends mobile push notifications asynchronously without blocking your web requests.
+
+*(One honest trade-off: `cooee` keeps presence and channel state in memory on a single node rather than clustering via Redis, keeping deployment simple and RAM tiny.)*
+
+---
+
+## Part of the GTFO Lightweight Suite
+
+`cooee` works with any web framework, and pairs naturally with our low-RAM self-hosting tools:
+- **[dropbear-httpd](https://github.com/gtfostudios/dropbear-httpd):** Zero-unsafe Rust web server with WebSocket reverse proxying.
+- **[walkabout](https://github.com/gtfostudios/walkabout):** Modular PHP 8.3+ web framework (uses `cooee` for the `chat` module).
+- **[bunyip-dns](https://github.com/gtfostudios/bunyip-dns)** and **[sinbin](https://github.com/gtfostudios/sinbin):** DNSSEC/adblock and `nftables` intrusion defense.

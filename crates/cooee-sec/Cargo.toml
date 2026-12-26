@@ -1,0 +1,38 @@
+[package]
+name = "cooee-sec"
+version = "0.2.1"
+edition = "2021"
+description = "Public-safe, #![forbid(unsafe_code)] Rust defensive security primitives: constant-time equality, MD5/SHA/HMAC hashing, htpasswd/RFC 7616 Digest auth, correlation tokens, path confinement, atomic file swaps, and secret/Trojan-Source redaction"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+name = "cooee_sec"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "cooee-sec"
+path = "src/bin/gtfo-sec.rs"
+required-features = ["cli"]
+
+[features]
+default = ["ct", "path", "fs", "redact"]
+ct = ["dep:subtle"]
+path = []
+fs = []
+redact = ["dep:regex"]
+hash = ["dep:md-5", "dep:sha1", "dep:sha2"]
+auth = ["ct", "hash", "dep:base64"]
+token = ["dep:base64"]
+cli = ["ct", "path", "fs", "redact", "hash", "auth", "token"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+md-5 = { version = "0.10", optional = true }
+regex = { version = "1", optional = true }
+sha1 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

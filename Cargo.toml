@@ -1,0 +1,29 @@
+[package]
+name = "cooee"
+version = "0.1.0"
+edition = "2021"
+description = "cooee - Lightweight Rust WebSocket, SSE, WebRTC signaling, and async FCM push relay"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "cooee"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+cooee-sec = { path = "crates/cooee-sec", default-features = false, features = ["ct"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
