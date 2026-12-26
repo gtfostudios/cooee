@@ -1,0 +1,21 @@
+[Unit]
+Description=cooee - Lightweight Rust WebSocket, SSE & WebRTC Signaling Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cooee
+Group=cooee
+EnvironmentFile=-/etc/cooee/cooee.env
+ExecStart=/usr/bin/cooee
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

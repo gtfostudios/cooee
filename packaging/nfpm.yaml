@@ -1,0 +1,28 @@
+name: "cooee"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "net"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Lightweight Rust WebSocket, SSE, WebRTC signaling, and async push relay for stateless web backends"
+homepage: "https://github.com/gtfostudios/cooee"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "${PKG_BIN_PATH}"
+    dst: "/usr/bin/cooee"
+    file_info:
+      mode: 0755
+  - src: "./packaging/cooee.service"
+    dst: "/lib/systemd/system/cooee.service"
+    file_info:
+      mode: 0644
+  - dst: "/etc/cooee"
+    type: "dir"
+    file_info:
+      mode: 0750
+
+scripts:
+  postinstall: "./packaging/postinstall.sh"
+  preremove: "./packaging/preremove.sh"
