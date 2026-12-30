@@ -102,12 +102,17 @@ jobs:
           tar -czf "release-out/${STAGE}.tar.gz" "$STAGE"
 
           if [[ -n "$NFPM_ARCH" ]]; then
-            curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_$(uname -m).tar.gz \
+            NFPM_DL_ARCH=$(uname -m)
+            [[ "$NFPM_DL_ARCH" == "aarch64" ]] && NFPM_DL_ARCH="arm64"
+            curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${NFPM_DL_ARCH}.tar.gz" \
               | tar -xz -C /tmp nfpm
-            PKG_ARCH="$NFPM_ARCH" PKG_VERSION="$VER" PKG_BIN_PATH="$BIN" \
-              /tmp/nfpm package -f packaging/nfpm.yaml -p deb -t "release-out/cooee_${VER}_${NFPM_ARCH}.deb"
-            PKG_ARCH="$NFPM_ARCH" PKG_VERSION="$VER" PKG_BIN_PATH="$BIN" \
-              /tmp/nfpm package -f packaging/nfpm.yaml -p rpm -t "release-out/cooee-${VER}-1.${NFPM_ARCH}.rpm"
+            sed \
+              -e "s|\${PKG_ARCH}|${NFPM_ARCH}|g" \
+              -e "s|\${PKG_VERSION}|${VER}|g" \
+              -e "s|\${PKG_BIN_PATH}|${BIN}|g" \
+              packaging/nfpm.yaml > /tmp/nfpm.yaml
+            /tmp/nfpm package -f /tmp/nfpm.yaml -p deb -t "release-out/cooee_${VER}_${NFPM_ARCH}.deb"
+            /tmp/nfpm package -f /tmp/nfpm.yaml -p rpm -t "release-out/cooee-${VER}-1.${NFPM_ARCH}.rpm"
           fi
           ls -lh release-out/
 
