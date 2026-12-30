@@ -9,6 +9,7 @@ User=cooee
 Group=cooee
 EnvironmentFile=-/etc/cooee/cooee.env
 ExecStart=/usr/local/bin/cooee
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

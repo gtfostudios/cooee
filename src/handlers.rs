@@ -9,7 +9,7 @@
 
 use crate::{
     net::PeerAddr,
-    ratelimit::{extract_client_ip, normalize_ip},
+    ratelimit::{extract_client_ip, normalize_ip, AcquireOutcome},
     state::{
         is_channel_allowed, unix_now_ms, AppState, BroadcastItem, ChannelKey, ConnPresenceSlot,
         Surface,
@@ -129,6 +129,8 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
     let active_channels = state.channels.len();
     Json(json!({
         "status": "online",
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("COOEE_GIT_SHA"),
         "runtime": "Rust (axum + tokio)",
         "uptime_seconds": state.started_at.elapsed().as_secs(),
         "active_websockets": state.active_ws.load(Ordering::Relaxed),
@@ -138,6 +140,7 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
         "total_fcm_queued": state.total_fcm_queued.load(Ordering::Relaxed),
         "total_fcm_sent": state.total_fcm_sent.load(Ordering::Relaxed),
         "total_fcm_failed": state.total_fcm_failed.load(Ordering::Relaxed),
+        "config_reloads": state.total_config_reloads.load(Ordering::Relaxed),
         "sandbox_landlock_abi": state.sandbox_status.landlock_abi,
         "sandbox_seccomp_wx": state.sandbox_status.seccomp_wx,
     }))
@@ -149,7 +152,7 @@ pub async fn metrics_handler(
     ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.metrics_enabled {
+    if !state.metrics_enabled.load(Ordering::Relaxed) {
         return (StatusCode::NOT_FOUND, "Metrics disabled").into_response();
     }
     if !normalize_ip(peer.ip()).is_loopback() && !state.check_auth_header(&headers) {
@@ -260,6 +263,17 @@ pub async fn metrics_handler(
         out,
         "cooee_fcm_failed_total {}",
         state.total_fcm_failed.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP cooee_config_reloads_total Successful live SIGHUP configuration reloads"
+    );
+    let _ = writeln!(out, "# TYPE cooee_config_reloads_total counter");
+    let _ = writeln!(
+        out,
+        "cooee_config_reloads_total {}",
+        state.total_config_reloads.load(Ordering::Relaxed)
     );
 
     let _ = writeln!(
@@ -592,11 +606,12 @@ pub async fn sse_handler(
 struct IpConnGuard {
     state: Arc<AppState>,
     ip: IpAddr,
+    tracked: bool,
 }
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
-        self.state.ip_conns.release(self.ip);
+        self.state.ip_conns.release(self.ip, self.tracked);
     }
 }
 
@@ -624,20 +639,28 @@ pub async fn ws_handler(
         return (StatusCode::BAD_REQUEST, "Expected WebSocket upgrade").into_response();
     };
 
-    let client_ip = extract_client_ip(peer, &headers, state.trust_proxy_headers);
-    if !state.ip_conns.try_acquire(client_ip) {
-        state
-            .total_ws_rejected_ip_limit
-            .fetch_add(1, Ordering::Relaxed);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many WebSocket connections from IP",
-        )
-            .into_response();
-    }
+    let client_ip = extract_client_ip(
+        peer,
+        &headers,
+        state.trust_proxy_headers.load(Ordering::Relaxed),
+    );
+    let tracked = match state.ip_conns.try_acquire(client_ip) {
+        AcquireOutcome::Allowed { tracked } => tracked,
+        AcquireOutcome::Rejected => {
+            state
+                .total_ws_rejected_ip_limit
+                .fetch_add(1, Ordering::Relaxed);
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many WebSocket connections from IP",
+            )
+                .into_response();
+        }
+    };
     let ip_guard = IpConnGuard {
         state: state.clone(),
         ip: client_ip,
+        tracked,
     };
 
     let surface = Surface::parse(&q.surface);
@@ -791,7 +814,11 @@ async fn handle_ws(
         }
     })
     .to_string();
-    if socket.send(Message::Text(Utf8Bytes::from(welcome))).await.is_err() {
+    if socket
+        .send(Message::Text(Utf8Bytes::from(welcome)))
+        .await
+        .is_err()
+    {
         drop(user_rx);
         drop(global_rx);
         return;

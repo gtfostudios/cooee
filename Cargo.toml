@@ -1,6 +1,6 @@
 [package]
 name = "cooee"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "cooee - Lightweight Rust WebSocket, SSE, WebRTC signaling, and async FCM push relay"
 license = "MIT OR Apache-2.0"

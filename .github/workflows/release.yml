@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-musl:
+    name: Static musl (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_label: linux-x86_64-musl
+            rust_target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            method: musl-tools
+            nfpm_arch: amd64
+          - target_label: linux-aarch64-musl
+            rust_target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            method: musl-tools
+            nfpm_arch: arm64
+          - target_label: linux-armv7-musl
+            rust_target: armv7-unknown-linux-musleabihf
+            os: ubuntu-24.04
+            method: zigbuild
+            nfpm_arch: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.rust_target }}
+
+      - name: Install native musl-tools
+        if: matrix.method == 'musl-tools'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install Zig & cargo-zigbuild (armv7 musl cross)
+        if: matrix.method == 'zigbuild'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xz-utils
+          curl -fsSL https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz | tar -xJ -C /tmp
+          echo "/tmp/zig-linux-x86_64-0.14.0" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild
+
+      - name: Build static musl binary (musl-tools)
+        if: matrix.method == 'musl-tools'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          TARGET_UNDERSCORE=$(echo "${{ matrix.rust_target }}" | tr '-' '_')
+          export "CC_${TARGET_UNDERSCORE}=musl-gcc"
+          cargo build --profile release-dist --locked --target "${{ matrix.rust_target }}"
+          BIN="target/${{ matrix.rust_target }}/release-dist/cooee"
+          file "$BIN"
+          "$BIN" --version
+
+      - name: Build static musl binary (cargo-zigbuild)
+        if: matrix.method == 'zigbuild'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo zigbuild --profile release-dist --locked --target "${{ matrix.rust_target }}"
+          BIN="target/${{ matrix.rust_target }}/release-dist/cooee"
+          file "$BIN"
+
+      - name: Package tarball and Linux .deb/.rpm
+        shell: bash
+        env:
+          LABEL: ${{ matrix.target_label }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          NFPM_ARCH: ${{ matrix.nfpm_arch }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VER=$(grep -m1 '^version =' Cargo.toml | cut -d'"' -f2)
+          if [[ "$REF_NAME" == v* ]]; then
+            TAG="$REF_NAME"
+          else
+            TAG="v${VER}"
+          fi
+          BIN="target/${RUST_TARGET}/release-dist/cooee"
+          mkdir -p release-out
+
+          STAGE="cooee-${TAG}-${LABEL}"
+          mkdir -p "$STAGE"
+          cp "$BIN" README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md deploy/cooee.service "$STAGE/"
+          tar -czf "release-out/${STAGE}.tar.gz" "$STAGE"
+
+          if [[ -n "$NFPM_ARCH" ]]; then
+            curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_$(uname -m).tar.gz \
+              | tar -xz -C /tmp nfpm
+            PKG_ARCH="$NFPM_ARCH" PKG_VERSION="$VER" PKG_BIN_PATH="$BIN" \
+              /tmp/nfpm package -f packaging/nfpm.yaml -p deb -t "release-out/cooee_${VER}_${NFPM_ARCH}.deb"
+            PKG_ARCH="$NFPM_ARCH" PKG_VERSION="$VER" PKG_BIN_PATH="$BIN" \
+              /tmp/nfpm package -f packaging/nfpm.yaml -p rpm -t "release-out/cooee-${VER}-1.${NFPM_ARCH}.rpm"
+          fi
+          ls -lh release-out/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_label }}
+          path: release-out/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-musl
+    if: startsWith(github.ref_name, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum cooee-*.tar.gz cooee_*.deb cooee-*.rpm > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/cooee-*.tar.gz
+            dist/cooee_*.deb
+            dist/cooee-*.rpm
+            dist/SHA256SUMS
+          generate_release_notes: true
+          prerelease: ${{ startsWith(github.ref_name, 'v0.') }}
+          body: |
+            Portable static `musl` binaries (`linux-x86_64`, `linux-aarch64`, `linux-armv7`) plus `.deb` and `.rpm` packages built with baseline CPU flags (zero `SIGILL` on older `x86_64` and Raspberry Pi `arm64`/`armv7` hardware).
+
+            Verify checksums before extracting or installing:
+            ```sh
+            sha256sum -c SHA256SUMS
+            ```

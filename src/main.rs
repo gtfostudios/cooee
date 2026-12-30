@@ -24,7 +24,9 @@ use cooee_sandbox::{apply_sandbox, SandboxPolicy, SandboxStatus};
 use std::{path::Path, sync::Arc, time::Duration};
 
 use crate::{
-    config::{format_redacted_config, load_config, parse_cli_args, RuntimeConfig},
+    config::{
+        format_redacted_config, load_config, load_reloadable_config, parse_cli_args, RuntimeConfig,
+    },
     handlers::{
         broadcast_handler, health_handler, metrics_handler, presence_handler, push_fcm_handler,
         sse_handler, ws_handler,
@@ -91,10 +93,50 @@ fn enforce_kernel_sandbox(cfg: &RuntimeConfig) -> Result<SandboxStatus, String> 
     }
     if let Some(ref cfg_path) = cfg.config_path {
         policy = policy.allow_ro(cfg_path);
+        // Allow parent directory read-only so `SIGHUP` reload survives atomic rename replacements.
+        if let Some(parent) = cfg_path.parent() {
+            if !parent.as_os_str().is_empty() && parent != Path::new("/") {
+                policy = policy.allow_ro(parent);
+            }
+        }
     }
 
     apply_sandbox(&policy).map_err(|e| e.to_string())
 }
+
+#[cfg(unix)]
+fn spawn_sighup_reloader(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let Ok(mut sighup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        else {
+            return;
+        };
+        while sighup.recv().await.is_some() {
+            match load_reloadable_config(state.config_path.as_deref()) {
+                Ok(reloaded) => {
+                    state.apply_reload(&reloaded);
+                    println!(
+                        "cooee reloaded live config (max_ws_per_ip={}, ws_msg_rate_per_sec={}, ws_msg_burst={}, metrics_enabled={}, trust_proxy_headers={})",
+                        reloaded.max_ws_per_ip,
+                        reloaded.ws_msg_rate_per_sec,
+                        reloaded.ws_msg_burst,
+                        reloaded.metrics_enabled,
+                        reloaded.trust_proxy_headers
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "WARN: SIGHUP config reload rejected (keeping active settings): {}",
+                        e
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_sighup_reloader(_state: Arc<AppState>) {}
 
 fn print_usage() {
     println!(
@@ -107,6 +149,7 @@ fn print_usage() {
            -c, --config <path>  Path to TOML v1.1 configuration file\n\
                --no-sandbox     Disable Linux Landlock + W^X seccomp-bpf self-sandbox\n\
                --dump-config    Print resolved configuration (secrets redacted) and exit\n\
+           -V, --version        Print version and git revision and exit\n\
            -h, --help           Show this help message"
     );
 }
@@ -121,6 +164,14 @@ fn main() {
     };
     if cli.show_help {
         print_usage();
+        return;
+    }
+    if cli.show_version {
+        println!(
+            "cooee {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("COOEE_GIT_SHA")
+        );
         return;
     }
 
@@ -167,11 +218,17 @@ async fn async_main(cfg: RuntimeConfig) {
     };
 
     let state = Arc::new(AppState::from_config(&cfg, http, sandbox_status));
+    spawn_sighup_reloader(state.clone());
     let app = build_router(state);
 
     println!(
-        "cooee realtime relay listening on http://{} ({} workers, landlock_abi={}, seccomp_wx={})",
-        bound, cfg.worker_threads, sandbox_status.landlock_abi, sandbox_status.seccomp_wx
+        "cooee {} ({}) listening on http://{} ({} workers, landlock_abi={}, seccomp_wx={})",
+        env!("CARGO_PKG_VERSION"),
+        env!("COOEE_GIT_SHA"),
+        bound,
+        cfg.worker_threads,
+        sandbox_status.landlock_abi,
+        sandbox_status.seccomp_wx
     );
 
     axum::serve(
@@ -187,8 +244,8 @@ async fn async_main(cfg: RuntimeConfig) {
 mod tests {
     use super::*;
     use crate::{
-        config::RuntimeConfig,
-        ratelimit::{extract_client_ip, IpConnTracker, ShardedGcraLimiter},
+        config::{load_reloadable_config, RuntimeConfig},
+        ratelimit::{extract_client_ip, AcquireOutcome, IpConnTracker, ShardedGcraLimiter},
         state::{encode_hex_32, is_channel_allowed, ChannelKey, ConnPresenceSlot, Surface},
     };
     use axum::http::HeaderMap;
@@ -341,29 +398,70 @@ mod tests {
     }
 
     #[test]
-    fn ip_conn_tracker_and_gcra_enforce_normalized_limits() {
+    fn ip_conn_tracker_and_gcra_enforce_normalized_limits_and_live_reload() {
         let tracker = IpConnTracker::new(2);
         let v4: IpAddr = "203.0.113.10".parse().unwrap();
         let v4_mapped: IpAddr = "::ffff:203.0.113.10".parse().unwrap();
 
-        assert!(tracker.try_acquire(v4));
-        assert!(tracker.try_acquire(v4_mapped));
+        assert_eq!(
+            tracker.try_acquire(v4),
+            AcquireOutcome::Allowed { tracked: true }
+        );
+        assert_eq!(
+            tracker.try_acquire(v4_mapped),
+            AcquireOutcome::Allowed { tracked: true }
+        );
         // 3rd attempt via IPv4 or IPv4-mapped IPv6 is rejected.
-        assert!(!tracker.try_acquire(v4));
-        assert!(!tracker.try_acquire(v4_mapped));
-        tracker.release(v4_mapped);
-        assert!(tracker.try_acquire(v4));
+        assert_eq!(tracker.try_acquire(v4), AcquireOutcome::Rejected);
+        assert_eq!(tracker.try_acquire(v4_mapped), AcquireOutcome::Rejected);
 
-        // GCRA burst enforcement.
+        // Live threshold increase allows a 3rd connection without dropping existing ones.
+        tracker.update_max_per_ip(3);
+        assert_eq!(
+            tracker.try_acquire(v4),
+            AcquireOutcome::Allowed { tracked: true }
+        );
+        assert_eq!(tracker.try_acquire(v4), AcquireOutcome::Rejected);
+
+        // Disabling (`0`) allows untracked acquisitions while tracked releases stay accurate.
+        tracker.update_max_per_ip(0);
+        assert_eq!(
+            tracker.try_acquire(v4),
+            AcquireOutcome::Allowed { tracked: false }
+        );
+        tracker.release(v4, false);
+        tracker.release(v4_mapped, true);
+        tracker.release(v4, true);
+        tracker.release(v4, true);
+
+        // Re-enabling at limit 1 permits exactly one slot again.
+        tracker.update_max_per_ip(1);
+        assert_eq!(
+            tracker.try_acquire(v4),
+            AcquireOutcome::Allowed { tracked: true }
+        );
+        assert_eq!(tracker.try_acquire(v4), AcquireOutcome::Rejected);
+
+        // GCRA burst enforcement and live reload.
         let limiter = ShardedGcraLimiter::new(1.0, 2, 128);
         assert!(limiter.check(v4));
         assert!(limiter.check(v4));
         assert!(limiter.check(v4_mapped));
         assert!(!limiter.check(v4));
+        // Live disable via reconfigure.
+        limiter.reconfigure(0.0, 20, 128);
+        assert!(!limiter.is_enabled());
+        assert!(limiter.check(v4));
+        // Live re-enable.
+        limiter.reconfigure(1.0, 1, 128);
+        assert!(limiter.is_enabled());
 
         // Proxy header extraction only trusted from loopback.
         let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "198.51.100.7, 127.0.0.1".parse().unwrap());
+        h.insert(
+            "x-forwarded-for",
+            "198.51.100.7, 127.0.0.1".parse().unwrap(),
+        );
         let loop_peer: SocketAddr = "127.0.0.1:44444".parse().unwrap();
         let remote_peer: SocketAddr = "203.0.113.99:44444".parse().unwrap();
         assert_eq!(
@@ -378,6 +476,48 @@ mod tests {
             extract_client_ip(remote_peer, &h, true),
             "203.0.113.99".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn reloadable_config_updates_state_and_rejects_invalid_toml() {
+        let dir = std::env::temp_dir().join(format!("cooee-reload-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cooee.toml");
+
+        std::fs::write(
+            &path,
+            "[server]\nmetrics_enabled = false\n[limits]\nmax_ws_per_ip = 4\nws_msg_rate_per_sec = 5.0\nws_msg_burst = 10\ntrust_proxy_headers = true\n",
+        )
+        .unwrap();
+
+        let reloaded = load_reloadable_config(Some(&path)).expect("valid TOML should reload");
+        assert!(!reloaded.metrics_enabled);
+        assert_eq!(reloaded.max_ws_per_ip, 4);
+        assert_eq!(reloaded.ws_msg_rate_per_sec, 5.0);
+        assert_eq!(reloaded.ws_msg_burst, 10);
+        assert!(reloaded.trust_proxy_headers);
+
+        let st = test_state();
+        st.apply_reload(&reloaded);
+        assert!(!st
+            .metrics_enabled
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert!(st
+            .trust_proxy_headers
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(st.ip_conns.max_per_ip(), 4);
+        assert!(st.ws_msg_limiter.is_enabled());
+        assert_eq!(
+            st.total_config_reloads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Invalid TOML must fail cleanly without panicking.
+        std::fs::write(&path, "[limits]\nws_msg_rate_per_sec = -5.0\n").unwrap();
+        assert!(load_reloadable_config(Some(&path)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -405,6 +545,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health["status"], "online");
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(health["git_sha"], env!("COOEE_GIT_SHA"));
+        assert_eq!(health["config_reloads"], 0);
         assert_eq!(health["sandbox_landlock_abi"], 0);
 
         let pres: serde_json::Value = client

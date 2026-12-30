@@ -5,7 +5,7 @@
 //! intentional single-flight `oauth_cache` `tokio::sync::Mutex`.
 
 use crate::{
-    config::RuntimeConfig,
+    config::{ReloadableConfig, RuntimeConfig},
     metrics::AtomicLog2Histogram,
     ratelimit::{IpConnTracker, ShardedGcraLimiter},
 };
@@ -14,17 +14,18 @@ use cooee_sandbox::SandboxStatus;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, Hash, Hasher},
     ops::{Deref, DerefMut},
+    path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Mutex};
 
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -464,9 +465,10 @@ pub struct AppState {
     bearer_key: Box<str>,
     hmac_key: hmac::Key,
     sa_path: Box<str>,
+    pub config_path: Option<PathBuf>,
     pub started_at: Instant,
-    pub metrics_enabled: bool,
-    pub trust_proxy_headers: bool,
+    pub metrics_enabled: AtomicBool,
+    pub trust_proxy_headers: AtomicBool,
     pub sandbox_status: SandboxStatus,
     pub channels: ChannelHub,
     pub presence: PresenceStore,
@@ -486,6 +488,7 @@ pub struct AppState {
     pub total_fcm_queued: Aligned64<AtomicU64>,
     pub total_fcm_sent: Aligned64<AtomicU64>,
     pub total_fcm_failed: Aligned64<AtomicU64>,
+    pub total_config_reloads: Aligned64<AtomicU64>,
 }
 
 impl AppState {
@@ -501,9 +504,10 @@ impl AppState {
             bearer_key,
             hmac_key,
             sa_path: cfg.sa_path.clone().into_boxed_str(),
+            config_path: cfg.config_path.clone(),
             started_at: Instant::now(),
-            metrics_enabled: cfg.metrics_enabled,
-            trust_proxy_headers: cfg.trust_proxy_headers,
+            metrics_enabled: AtomicBool::new(cfg.metrics_enabled),
+            trust_proxy_headers: AtomicBool::new(cfg.trust_proxy_headers),
             sandbox_status,
             channels: ChannelHub::new(),
             presence: PresenceStore::new(),
@@ -526,7 +530,23 @@ impl AppState {
             total_fcm_queued: Aligned64::new(AtomicU64::new(0)),
             total_fcm_sent: Aligned64::new(AtomicU64::new(0)),
             total_fcm_failed: Aligned64::new(AtomicU64::new(0)),
+            total_config_reloads: Aligned64::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Applies reloaded limits and flags atomically without dropping active WebSocket sessions.
+    pub fn apply_reload(&self, cfg: &ReloadableConfig) {
+        self.metrics_enabled
+            .store(cfg.metrics_enabled, Ordering::Relaxed);
+        self.trust_proxy_headers
+            .store(cfg.trust_proxy_headers, Ordering::Relaxed);
+        self.ip_conns.update_max_per_ip(cfg.max_ws_per_ip);
+        self.ws_msg_limiter.reconfigure(
+            cfg.ws_msg_rate_per_sec,
+            cfg.ws_msg_burst,
+            cfg.max_tracked_ips,
+        );
+        self.total_config_reloads.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Monotonic milliseconds elapsed since server start (fits easily in 63 bits for >292M years).

@@ -4,7 +4,7 @@ A lightweight, low-memory Rust WebSocket, Server-Sent Events (SSE), WebRTC signa
 
 `cooee` sits behind `dropbear-httpd` or Apache 2.4, holds open client WebSocket and SSE connections in a few megabytes of RAM, authenticates clients with short-lived HMAC-SHA256 tickets, and fans out real-time chat messages, presence events, and WebRTC call signals in under 1 ms.
 
-**Current status:** Pre-1.0 (`v0.1.0`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.1.1`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Benchmarks](BENCHMARKS.md) | [Testing](TESTING.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
@@ -18,7 +18,7 @@ Request/response runtimes like PHP-FPM are great for web apps, but they cannot h
 - **Hardware-accelerated constant-time tickets:** Clients authenticate with HMAC-SHA256 tokens verified in constant time (`ring` + `subtle`) with zero heap allocations on the handshake path.
 - **WebRTC signaling & lock-free presence:** Tracks online connections per user in 16 cache-line-aligned shards with atomic heartbeat updates, routing `offer`, `answer`, and `ICE` candidate signals over `TCP_NODELAY` sockets.
 - **Optional async HTTP/2 FCM push:** Sends mobile push notifications asynchronously with bounded concurrency (`32` streams) and cached RSA signing keys without blocking web requests.
-- **Hardened & observable:** Supports TOML v1.1 config (`--config`, `--dump-config`), optional per-IP WebSocket connection caps and GCRA message-rate throttling, loopback Prometheus `/metrics`, and unprivileged Linux Landlock + `W^X` `seccomp-bpf` self-sandboxing.
+- **Hardened & observable:** Supports TOML v1.1 config (`--config`, `--dump-config`, live `SIGHUP` reload without dropping WebSocket sessions), optional per-IP WebSocket connection caps and GCRA message-rate throttling, loopback Prometheus `/metrics`, and unprivileged Linux Landlock + `W^X` `seccomp-bpf` self-sandboxing.
 
 *(One honest trade-off: `cooee` keeps presence and channel state in memory on a single node rather than clustering via Redis, keeping deployment simple and RAM tiny.)*
 

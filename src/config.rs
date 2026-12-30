@@ -68,12 +68,24 @@ pub struct RuntimeConfig {
     pub trust_proxy_headers: bool,
 }
 
-/// Parsed CLI flags (`--config <path>`, `--no-sandbox`, `--dump-config`, `--help`).
+/// Subset of runtime settings that can be reloaded live via `SIGHUP` without dropping sessions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReloadableConfig {
+    pub metrics_enabled: bool,
+    pub max_ws_per_ip: u32,
+    pub ws_msg_rate_per_sec: f64,
+    pub ws_msg_burst: u32,
+    pub max_tracked_ips: usize,
+    pub trust_proxy_headers: bool,
+}
+
+/// Parsed CLI flags (`--config <path>`, `--no-sandbox`, `--dump-config`, `--version`, `--help`).
 #[derive(Debug, Default)]
 pub struct CliArgs {
     pub config: Option<PathBuf>,
     pub no_sandbox: bool,
     pub dump_config: bool,
+    pub show_version: bool,
     pub show_help: bool,
 }
 
@@ -83,6 +95,7 @@ pub fn parse_cli_args() -> Result<CliArgs, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => out.show_help = true,
+            "-V" | "--version" => out.show_version = true,
             "--no-sandbox" => out.no_sandbox = true,
             "--dump-config" => out.dump_config = true,
             "-c" | "--config" => {
@@ -200,6 +213,63 @@ fn parse_env_bool(keys: &[&str]) -> Option<bool> {
     })
 }
 
+fn resolve_reloadable(file_cfg: &FileConfig) -> Result<ReloadableConfig, String> {
+    let metrics_enabled = parse_env_bool(&["COOEE_METRICS", "REALTIME_METRICS"])
+        .or(file_cfg.server.metrics_enabled)
+        .unwrap_or(true);
+
+    let max_ws_per_ip = env_first(&["COOEE_MAX_WS_PER_IP", "REALTIME_MAX_WS_PER_IP"])
+        .and_then(|v| v.parse::<u32>().ok())
+        .or(file_cfg.limits.max_ws_per_ip)
+        .unwrap_or(0);
+
+    let ws_msg_rate_per_sec = env_first(&["COOEE_WS_MSG_RATE", "REALTIME_WS_MSG_RATE"])
+        .and_then(|v| v.parse::<f64>().ok())
+        .or(file_cfg.limits.ws_msg_rate_per_sec)
+        .unwrap_or(0.0);
+    if !ws_msg_rate_per_sec.is_finite() || ws_msg_rate_per_sec < 0.0 {
+        return Err(format!(
+            "ws_msg_rate_per_sec must be finite and >= 0 (got {})",
+            ws_msg_rate_per_sec
+        ));
+    }
+
+    let ws_msg_burst = env_first(&["COOEE_WS_MSG_BURST", "REALTIME_WS_MSG_BURST"])
+        .and_then(|v| v.parse::<u32>().ok())
+        .or(file_cfg.limits.ws_msg_burst)
+        .unwrap_or(20);
+
+    let max_tracked_ips = file_cfg.limits.max_tracked_ips.unwrap_or(65_536);
+
+    let trust_proxy_headers = parse_env_bool(&["COOEE_TRUST_PROXY", "REALTIME_TRUST_PROXY"])
+        .or(file_cfg.limits.trust_proxy_headers)
+        .unwrap_or(false);
+
+    Ok(ReloadableConfig {
+        metrics_enabled,
+        max_ws_per_ip,
+        ws_msg_rate_per_sec,
+        ws_msg_burst,
+        max_tracked_ips,
+        trust_proxy_headers,
+    })
+}
+
+/// Reloads live-updatable limits and flags from `config_path` (if configured) plus env overrides.
+/// Fail-safe: returns `Err` on unreadable/invalid TOML so callers keep existing settings intact.
+pub fn load_reloadable_config(config_path: Option<&Path>) -> Result<ReloadableConfig, String> {
+    let file_cfg: FileConfig = match config_path {
+        Some(path) => {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("Failed to read config {}: {}", path.display(), e))?;
+            toml::from_str(&raw)
+                .map_err(|e| format!("Invalid TOML in {}: {}", path.display(), e))?
+        }
+        None => FileConfig::default(),
+    };
+    resolve_reloadable(&file_cfg)
+}
+
 /// Loads, merges, and validates configuration from CLI > env > TOML v1.1 > defaults.
 pub fn load_config(cli: &CliArgs) -> Result<RuntimeConfig, String> {
     let config_path = discover_config_path(cli.config.as_deref());
@@ -214,7 +284,7 @@ pub fn load_config(cli: &CliArgs) -> Result<RuntimeConfig, String> {
     };
 
     let host = env_first(&["COOEE_HOST", "REALTIME_HOST"])
-        .or(file_cfg.server.host)
+        .or_else(|| file_cfg.server.host.clone())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
     let port: u16 = env_first(&["COOEE_PORT", "REALTIME_PORT"])
@@ -251,10 +321,6 @@ pub fn load_config(cli: &CliArgs) -> Result<RuntimeConfig, String> {
         SandboxMode::Auto
     };
 
-    let metrics_enabled = parse_env_bool(&["COOEE_METRICS", "REALTIME_METRICS"])
-        .or(file_cfg.server.metrics_enabled)
-        .unwrap_or(true);
-
     let app_key = read_app_key(file_cfg.server.app_key_file.as_deref())?;
     if !cli.dump_config && (app_key.len() < 32 || app_key == LEGACY_INSECURE_APP_KEY) {
         return Err(
@@ -264,49 +330,24 @@ pub fn load_config(cli: &CliArgs) -> Result<RuntimeConfig, String> {
     }
 
     let sa_path = env_first(&["COOEE_FCM_SERVICE_ACCOUNT_PATH", "FCM_SERVICE_ACCOUNT_PATH"])
-        .or(file_cfg.fcm.service_account_path)
+        .or_else(|| file_cfg.fcm.service_account_path.clone())
         .unwrap_or_else(|| DEFAULT_SA_PATH.to_string());
 
-    let max_ws_per_ip = env_first(&["COOEE_MAX_WS_PER_IP", "REALTIME_MAX_WS_PER_IP"])
-        .and_then(|v| v.parse::<u32>().ok())
-        .or(file_cfg.limits.max_ws_per_ip)
-        .unwrap_or(0);
-
-    let ws_msg_rate_per_sec = env_first(&["COOEE_WS_MSG_RATE", "REALTIME_WS_MSG_RATE"])
-        .and_then(|v| v.parse::<f64>().ok())
-        .or(file_cfg.limits.ws_msg_rate_per_sec)
-        .unwrap_or(0.0);
-    if !ws_msg_rate_per_sec.is_finite() || ws_msg_rate_per_sec < 0.0 {
-        return Err(format!(
-            "ws_msg_rate_per_sec must be finite and >= 0 (got {})",
-            ws_msg_rate_per_sec
-        ));
-    }
-
-    let ws_msg_burst = env_first(&["COOEE_WS_MSG_BURST", "REALTIME_WS_MSG_BURST"])
-        .and_then(|v| v.parse::<u32>().ok())
-        .or(file_cfg.limits.ws_msg_burst)
-        .unwrap_or(20);
-
-    let max_tracked_ips = file_cfg.limits.max_tracked_ips.unwrap_or(65_536);
-
-    let trust_proxy_headers = parse_env_bool(&["COOEE_TRUST_PROXY", "REALTIME_TRUST_PROXY"])
-        .or(file_cfg.limits.trust_proxy_headers)
-        .unwrap_or(false);
+    let reloadable = resolve_reloadable(&file_cfg)?;
 
     Ok(RuntimeConfig {
         config_path,
         bind_addr,
         worker_threads,
         sandbox_mode,
-        metrics_enabled,
+        metrics_enabled: reloadable.metrics_enabled,
         app_key,
         sa_path,
-        max_ws_per_ip,
-        ws_msg_rate_per_sec,
-        ws_msg_burst,
-        max_tracked_ips,
-        trust_proxy_headers,
+        max_ws_per_ip: reloadable.max_ws_per_ip,
+        ws_msg_rate_per_sec: reloadable.ws_msg_rate_per_sec,
+        ws_msg_burst: reloadable.ws_msg_burst,
+        max_tracked_ips: reloadable.max_tracked_ips,
+        trust_proxy_headers: reloadable.trust_proxy_headers,
     })
 }
 

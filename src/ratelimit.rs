@@ -9,7 +9,10 @@ use axum::http::HeaderMap;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        Mutex, RwLock,
+    },
     time::Instant,
 };
 
@@ -74,45 +77,63 @@ fn ip_shard_idx(ip: IpAddr) -> usize {
 type ConnShard = RwLock<HashMap<IpAddr, u32, FastBuildHasher>>;
 
 /// 16-shard per-IP active WebSocket connection cap (`0` = unlimited).
+/// Supports lock-free live threshold updates via `SIGHUP` without dropping active connections.
 pub struct IpConnTracker {
-    max_per_ip: u32,
+    max_per_ip: AtomicU32,
     shards: [Aligned64<ConnShard>; RL_SHARDS],
+}
+
+/// Outcome of attempting to acquire an IP WebSocket slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquireOutcome {
+    /// Allowed; boolean indicates whether a counter slot was reserved and must be released.
+    Allowed { tracked: bool },
+    /// Rejected because the IP is at or above the current `max_per_ip` threshold.
+    Rejected,
 }
 
 impl IpConnTracker {
     pub fn new(max_per_ip: u32) -> Self {
         Self {
-            max_per_ip,
+            max_per_ip: AtomicU32::new(max_per_ip),
             shards: std::array::from_fn(|_| {
                 Aligned64::new(RwLock::new(HashMap::with_hasher(FastBuildHasher)))
             }),
         }
     }
 
+    #[cfg(test)]
     #[inline]
-    pub const fn is_enabled(&self) -> bool {
-        self.max_per_ip > 0
+    pub fn max_per_ip(&self) -> u32 {
+        self.max_per_ip.load(Ordering::Relaxed)
     }
 
-    /// Attempts to reserve one active WebSocket slot for `ip`. Returns `false` if at limit.
-    pub fn try_acquire(&self, ip: IpAddr) -> bool {
-        if !self.is_enabled() {
-            return true;
+    /// Updates the per-IP cap atomically (`0` disables enforcement for future upgrades).
+    #[inline]
+    pub fn update_max_per_ip(&self, new_max: u32) {
+        self.max_per_ip.store(new_max, Ordering::Relaxed);
+    }
+
+    /// Attempts to reserve one active WebSocket slot for `ip`.
+    pub fn try_acquire(&self, ip: IpAddr) -> AcquireOutcome {
+        let limit = self.max_per_ip.load(Ordering::Relaxed);
+        if limit == 0 {
+            return AcquireOutcome::Allowed { tracked: false };
         }
         let norm = normalize_ip(ip);
         let shard = &self.shards[ip_shard_idx(norm)];
         let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
         let count = map.entry(norm).or_insert(0);
-        if *count >= self.max_per_ip {
-            return false;
+        if *count >= limit {
+            return AcquireOutcome::Rejected;
         }
         *count += 1;
-        true
+        AcquireOutcome::Allowed { tracked: true }
     }
 
-    /// Releases one active WebSocket slot for `ip`, pruning the map entry at zero.
-    pub fn release(&self, ip: IpAddr) {
-        if !self.is_enabled() {
+    /// Releases one previously tracked active WebSocket slot for `ip`, pruning at zero.
+    pub fn release(&self, ip: IpAddr, tracked: bool) {
+        if !tracked {
             return;
         }
         let norm = normalize_ip(ip);
@@ -133,30 +154,41 @@ type GcraShard = Mutex<HashMap<IpAddr, u64, FastBuildHasher>>;
 /// 16-shard cache-line-aligned GCRA (smooth leaky-bucket) message-rate throttler.
 ///
 /// Tracks Theoretical Arrival Time (TAT) in nanoseconds per normalized IP with O(1) bounded
-/// eviction so flood traffic cannot grow heap usage unboundedly.
+/// eviction so flood traffic cannot grow heap usage unboundedly. Supports lock-free live
+/// reconfiguration via `SIGHUP`.
 pub struct ShardedGcraLimiter {
-    enabled: bool,
-    emission_interval_ns: u64,
-    burst_tolerance_ns: u64,
-    per_shard_cap: usize,
+    enabled: AtomicBool,
+    emission_interval_ns: AtomicU64,
+    burst_tolerance_ns: AtomicU64,
+    per_shard_cap: AtomicUsize,
     epoch: Instant,
     shards: [Aligned64<GcraShard>; RL_SHARDS],
 }
 
 impl ShardedGcraLimiter {
-    pub fn new(rate_per_sec: f64, burst: u32, max_tracked: usize) -> Self {
+    fn compute_params(
+        rate_per_sec: f64,
+        burst: u32,
+        max_tracked: usize,
+    ) -> (bool, u64, u64, usize) {
         let enabled = rate_per_sec > 0.0 && rate_per_sec.is_finite();
         let rate = if enabled { rate_per_sec } else { 1.0 };
         let emission_ns = ((1_000_000_000.0 / rate).round() as u64).max(1);
         let burst_ns = emission_ns.saturating_mul(u64::from(burst.max(1)));
         let cap = max_tracked.clamp(64, 262_144);
         let per_shard_cap = cap.div_ceil(RL_SHARDS).max(8);
+        (enabled, emission_ns, burst_ns, per_shard_cap)
+    }
+
+    pub fn new(rate_per_sec: f64, burst: u32, max_tracked: usize) -> Self {
+        let (enabled, emission_ns, burst_ns, per_shard_cap) =
+            Self::compute_params(rate_per_sec, burst, max_tracked);
 
         Self {
-            enabled,
-            emission_interval_ns: emission_ns,
-            burst_tolerance_ns: burst_ns,
-            per_shard_cap,
+            enabled: AtomicBool::new(enabled),
+            emission_interval_ns: AtomicU64::new(emission_ns),
+            burst_tolerance_ns: AtomicU64::new(burst_ns),
+            per_shard_cap: AtomicUsize::new(per_shard_cap),
             epoch: Instant::now(),
             shards: std::array::from_fn(|_| {
                 Aligned64::new(Mutex::new(HashMap::with_hasher(FastBuildHasher)))
@@ -164,17 +196,32 @@ impl ShardedGcraLimiter {
         }
     }
 
+    /// Updates GCRA rate, burst, and per-shard cap atomically without dropping connections.
+    pub fn reconfigure(&self, rate_per_sec: f64, burst: u32, max_tracked: usize) {
+        let (enabled, emission_ns, burst_ns, per_shard_cap) =
+            Self::compute_params(rate_per_sec, burst, max_tracked);
+        self.emission_interval_ns
+            .store(emission_ns, Ordering::Relaxed);
+        self.burst_tolerance_ns.store(burst_ns, Ordering::Relaxed);
+        self.per_shard_cap.store(per_shard_cap, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
     #[inline]
-    pub const fn is_enabled(&self) -> bool {
-        self.enabled
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
     }
 
     /// Checks and consumes 1 cell for `ip`. Returns `true` if allowed, `false` if throttled.
     #[inline]
     pub fn check(&self, ip: IpAddr) -> bool {
-        if !self.enabled {
+        if !self.enabled.load(Ordering::Acquire) {
             return true;
         }
+        let emission_ns = self.emission_interval_ns.load(Ordering::Relaxed);
+        let burst_ns = self.burst_tolerance_ns.load(Ordering::Relaxed);
+        let per_shard_cap = self.per_shard_cap.load(Ordering::Relaxed);
+
         let norm = normalize_ip(ip);
         let now_ns = self.epoch.elapsed().as_nanos() as u64;
         let shard = &self.shards[ip_shard_idx(norm)];
@@ -182,7 +229,7 @@ impl ShardedGcraLimiter {
             return true;
         };
 
-        if !map.contains_key(&norm) && map.len() >= self.per_shard_cap {
+        if !map.contains_key(&norm) && map.len() >= per_shard_cap {
             // Bounded O(1) eviction: reclaim an expired TAT first, else oldest TAT in sample.
             let evict = map
                 .iter()
@@ -196,12 +243,12 @@ impl ShardedGcraLimiter {
         }
 
         let tat = *map.get(&norm).unwrap_or(&now_ns);
-        let allow_at = tat.saturating_sub(self.burst_tolerance_ns);
+        let allow_at = tat.saturating_sub(burst_ns);
         if now_ns < allow_at {
             return false;
         }
 
-        let next_tat = tat.max(now_ns).saturating_add(self.emission_interval_ns);
+        let next_tat = tat.max(now_ns).saturating_add(emission_ns);
         map.insert(norm, next_tat);
         true
     }
