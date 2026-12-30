@@ -40,15 +40,15 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(|| async { "cooee realtime WebSocket, SSE & push relay (Rust)" }),
         )
         .route("/health", get(health_handler))
-        .route("/status", get(health_handler))
+        .route("/status", get(health_handler)) // compatibility alias
         .route("/metrics", get(metrics_handler))
         .route("/internal/presence/{user_id}", get(presence_handler))
         .route("/broadcast", post(broadcast_handler))
         .route("/push/fcm", post(push_fcm_handler))
         .route("/ws", get(ws_handler))
-        .route("/realtime/ws", get(ws_handler))
+        .route("/realtime/ws", get(ws_handler)) // compatibility alias
         .route("/sse", get(sse_handler))
-        .route("/realtime/sse", get(sse_handler))
+        .route("/realtime/sse", get(sse_handler)) // compatibility alias
         .with_state(state)
 }
 
@@ -154,8 +154,7 @@ async fn async_main(cfg: RuntimeConfig) {
         .expect("Failed to build HTTP client");
 
     // 1. Bind listening socket BEFORE sealing Landlock TCP bind rules.
-    let listener =
-        TunedTcpListener::bind(cfg.bind_addr).expect("Failed to bind realtime hub listener");
+    let listener = TunedTcpListener::bind(cfg.bind_addr).expect("Failed to bind cooee listener");
     let bound = listener.local_addr().unwrap_or(cfg.bind_addr);
 
     // 2. Apply unprivileged Linux Landlock + W^X seccomp-bpf self-sandbox.

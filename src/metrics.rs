@@ -1,7 +1,7 @@
 //! Lock-free `O(1)` power-of-2 latency histogram (`536 B`) and Prometheus text exposition.
 //!
-//! Adapted from `gtfo-math::stats::Log2Histogram` using atomics so hot `/broadcast` paths
-//! record microsecond latency with zero locks and zero heap allocations.
+//! Uses 65 atomic power-of-2 buckets so hot `/broadcast` paths record microsecond latency
+//! with zero locks and zero heap allocations.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};

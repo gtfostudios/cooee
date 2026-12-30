@@ -4,7 +4,7 @@
 //! (`::ffff:a.b.c.d`) so dual-stack clients cannot bypass IPv4 limits, and bounds tracked keys
 //! with O(1) sampled stale eviction to resist spoofed-IP memory exhaustion.
 
-use crate::state::{CachePadded, FastBuildHasher};
+use crate::state::{Aligned64, FastBuildHasher};
 use axum::http::HeaderMap;
 use std::{
     collections::HashMap,
@@ -76,7 +76,7 @@ type ConnShard = RwLock<HashMap<IpAddr, u32, FastBuildHasher>>;
 /// 16-shard per-IP active WebSocket connection cap (`0` = unlimited).
 pub struct IpConnTracker {
     max_per_ip: u32,
-    shards: [CachePadded<ConnShard>; RL_SHARDS],
+    shards: [Aligned64<ConnShard>; RL_SHARDS],
 }
 
 impl IpConnTracker {
@@ -84,7 +84,7 @@ impl IpConnTracker {
         Self {
             max_per_ip,
             shards: std::array::from_fn(|_| {
-                CachePadded::new(RwLock::new(HashMap::with_hasher(FastBuildHasher)))
+                Aligned64::new(RwLock::new(HashMap::with_hasher(FastBuildHasher)))
             }),
         }
     }
@@ -140,7 +140,7 @@ pub struct ShardedGcraLimiter {
     burst_tolerance_ns: u64,
     per_shard_cap: usize,
     epoch: Instant,
-    shards: [CachePadded<GcraShard>; RL_SHARDS],
+    shards: [Aligned64<GcraShard>; RL_SHARDS],
 }
 
 impl ShardedGcraLimiter {
@@ -159,7 +159,7 @@ impl ShardedGcraLimiter {
             per_shard_cap,
             epoch: Instant::now(),
             shards: std::array::from_fn(|_| {
-                CachePadded::new(Mutex::new(HashMap::with_hasher(FastBuildHasher)))
+                Aligned64::new(Mutex::new(HashMap::with_hasher(FastBuildHasher)))
             }),
         }
     }

@@ -14,6 +14,7 @@ use cooee_sandbox::SandboxStatus;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, Hash, Hasher},
@@ -40,19 +41,19 @@ const CHANNEL_CAPACITY: usize = 128;
 const ACTIVE_BIT: u64 = 1u64 << 63;
 const TIME_MASK: u64 = !ACTIVE_BIT;
 
-/// 64-byte cache-line padding wrapper to prevent false sharing between cores.
+/// 64-byte cache-line alignment wrapper to prevent false sharing between CPU cores.
 #[repr(align(64))]
 #[derive(Debug)]
-pub struct CachePadded<T>(pub T);
+pub struct Aligned64<T>(pub T);
 
-impl<T> CachePadded<T> {
+impl<T> Aligned64<T> {
     #[inline]
     pub const fn new(val: T) -> Self {
         Self(val)
     }
 }
 
-impl<T> Deref for CachePadded<T> {
+impl<T> Deref for Aligned64<T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -60,7 +61,7 @@ impl<T> Deref for CachePadded<T> {
     }
 }
 
-impl<T> DerefMut for CachePadded<T> {
+impl<T> DerefMut for Aligned64<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
@@ -181,14 +182,14 @@ type ChannelShard = RwLock<HashMap<ChannelKey, broadcast::Sender<BroadcastItem>,
 
 /// 16-shard cache-line-aligned channel registry using synchronous `RwLock`s (never held across `.await`).
 pub struct ChannelHub {
-    shards: [CachePadded<ChannelShard>; SHARD_COUNT],
+    shards: [Aligned64<ChannelShard>; SHARD_COUNT],
 }
 
 impl ChannelHub {
     pub fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| {
-                CachePadded::new(RwLock::new(HashMap::with_hasher(FastBuildHasher)))
+                Aligned64::new(RwLock::new(HashMap::with_hasher(FastBuildHasher)))
             }),
         }
     }
@@ -336,14 +337,14 @@ type PresenceShard = RwLock<HashMap<i64, Vec<Arc<ConnPresenceSlot>>, FastBuildHa
 
 /// 16-shard, `user_id`-indexed presence store: O(user_conns) lookups instead of O(total_conns) scans.
 pub struct PresenceStore {
-    shards: [CachePadded<PresenceShard>; SHARD_COUNT],
+    shards: [Aligned64<PresenceShard>; SHARD_COUNT],
 }
 
 impl PresenceStore {
     pub fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| {
-                CachePadded::new(RwLock::new(HashMap::with_hasher(FastBuildHasher)))
+                Aligned64::new(RwLock::new(HashMap::with_hasher(FastBuildHasher)))
             }),
         }
     }
@@ -474,17 +475,17 @@ pub struct AppState {
     pub broadcast_latency_us: AtomicLog2Histogram,
     pub http: reqwest::Client,
     oauth_cache: Mutex<Option<CachedOAuth>>,
-    // Cache-line-padded write-hot counters to eliminate MESI false sharing.
-    pub next_conn_id: CachePadded<AtomicU64>,
-    pub active_ws: CachePadded<AtomicUsize>,
-    pub active_sse: CachePadded<AtomicUsize>,
-    pub total_broadcasts: CachePadded<AtomicU64>,
-    pub total_broadcast_deliveries: CachePadded<AtomicU64>,
-    pub total_ws_rate_limited: CachePadded<AtomicU64>,
-    pub total_ws_rejected_ip_limit: CachePadded<AtomicU64>,
-    pub total_fcm_queued: CachePadded<AtomicU64>,
-    pub total_fcm_sent: CachePadded<AtomicU64>,
-    pub total_fcm_failed: CachePadded<AtomicU64>,
+    // Cache-line-aligned write-hot counters to eliminate MESI false sharing.
+    pub next_conn_id: Aligned64<AtomicU64>,
+    pub active_ws: Aligned64<AtomicUsize>,
+    pub active_sse: Aligned64<AtomicUsize>,
+    pub total_broadcasts: Aligned64<AtomicU64>,
+    pub total_broadcast_deliveries: Aligned64<AtomicU64>,
+    pub total_ws_rate_limited: Aligned64<AtomicU64>,
+    pub total_ws_rejected_ip_limit: Aligned64<AtomicU64>,
+    pub total_fcm_queued: Aligned64<AtomicU64>,
+    pub total_fcm_sent: Aligned64<AtomicU64>,
+    pub total_fcm_failed: Aligned64<AtomicU64>,
 }
 
 impl AppState {
@@ -515,16 +516,16 @@ impl AppState {
             broadcast_latency_us: AtomicLog2Histogram::new(),
             http,
             oauth_cache: Mutex::new(None),
-            next_conn_id: CachePadded::new(AtomicU64::new(1)),
-            active_ws: CachePadded::new(AtomicUsize::new(0)),
-            active_sse: CachePadded::new(AtomicUsize::new(0)),
-            total_broadcasts: CachePadded::new(AtomicU64::new(0)),
-            total_broadcast_deliveries: CachePadded::new(AtomicU64::new(0)),
-            total_ws_rate_limited: CachePadded::new(AtomicU64::new(0)),
-            total_ws_rejected_ip_limit: CachePadded::new(AtomicU64::new(0)),
-            total_fcm_queued: CachePadded::new(AtomicU64::new(0)),
-            total_fcm_sent: CachePadded::new(AtomicU64::new(0)),
-            total_fcm_failed: CachePadded::new(AtomicU64::new(0)),
+            next_conn_id: Aligned64::new(AtomicU64::new(1)),
+            active_ws: Aligned64::new(AtomicUsize::new(0)),
+            active_sse: Aligned64::new(AtomicUsize::new(0)),
+            total_broadcasts: Aligned64::new(AtomicU64::new(0)),
+            total_broadcast_deliveries: Aligned64::new(AtomicU64::new(0)),
+            total_ws_rate_limited: Aligned64::new(AtomicU64::new(0)),
+            total_ws_rejected_ip_limit: Aligned64::new(AtomicU64::new(0)),
+            total_fcm_queued: Aligned64::new(AtomicU64::new(0)),
+            total_fcm_sent: Aligned64::new(AtomicU64::new(0)),
+            total_fcm_failed: Aligned64::new(AtomicU64::new(0)),
         }
     }
 
@@ -558,7 +559,7 @@ impl AppState {
 
         // 3. Encode 32-byte digest into stack [u8; 64] lowercase hex and compare in constant time.
         let expected_hex = encode_hex_32(tag.as_ref());
-        cooee_sec::ct_eq_fixed(&expected_hex, provided)
+        ct_eq(&expected_hex, provided)
     }
 
     /// Constant-time header auth against precomputed raw key and `"Bearer <key>"` (0 allocs).
@@ -570,8 +571,7 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let h_bytes = header_val.as_bytes();
-        cooee_sec::ct_eq(h_bytes, self.app_key.as_bytes())
-            || cooee_sec::ct_eq(h_bytes, self.bearer_key.as_bytes())
+        ct_eq(h_bytes, self.app_key.as_bytes()) || ct_eq(h_bytes, self.bearer_key.as_bytes())
     }
 
     /// Single-flight async OAuth2 access token refresh with mtime-checked RSA key caching.
@@ -660,6 +660,12 @@ impl AppState {
 
         Ok((access_token, project_id))
     }
+}
+
+/// Constant-time byte-slice comparison backed by `subtle::ConstantTimeEq`.
+#[inline]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 /// Zero-allocation lowercase ASCII hex encoding of a 32-byte digest into `[u8; 64]`.

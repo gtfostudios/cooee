@@ -12,11 +12,19 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cooee.service
 ```
 
+## Configuration
+
+Configure `cooee` via `/etc/cooee/cooee.toml` (TOML v1.1) or environment variables in `/etc/cooee/cooee.env`. Primary variables use the `COOEE_*` prefix (`COOEE_HOST`, `COOEE_PORT`, `COOEE_APP_KEY`, `COOEE_WORKERS`, `COOEE_SANDBOX`, `COOEE_METRICS`, `COOEE_MAX_WS_PER_IP`, `COOEE_WS_MSG_RATE`, `COOEE_WS_MSG_BURST`, `COOEE_TRUST_PROXY`, `COOEE_FCM_SERVICE_ACCOUNT_PATH`). Legacy `REALTIME_*` and `APP_KEY` variables are still accepted as fallbacks.
+
+Default listen address is `127.0.0.1:8088`. Run `cooee --dump-config` to inspect the resolved settings with secrets redacted.
+
 ## Reverse Proxy Configuration (`dropbear-httpd` or Apache 2.4)
 
-Proxy `/ws` and `/events` to `cooee` on loopback while keeping the internal publish endpoint strictly on `127.0.0.1`:
+Proxy `/ws` and `/sse` to `cooee` on loopback while keeping `/broadcast`, `/push/fcm`, `/internal/presence/*`, and `/metrics` strictly on `127.0.0.1`:
 
 ```apache
-ProxyPass /ws ws://127.0.0.1:8085/ws
-ProxyPassReverse /ws ws://127.0.0.1:8085/ws
+ProxyPass /ws ws://127.0.0.1:8088/ws
+ProxyPassReverse /ws ws://127.0.0.1:8088/ws
+ProxyPass /sse http://127.0.0.1:8088/sse
+ProxyPassReverse /sse http://127.0.0.1:8088/sse
 ```
