@@ -1,0 +1,10 @@
+[package]
+name = "cooee-sandbox"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Unprivileged Linux kernel self-sandbox (Landlock ABI v1-v7 filesystem & TCP rules + W^X seccomp-bpf with TSYNC) with graceful cross-OS degradation"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

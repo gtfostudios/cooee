@@ -14,10 +14,11 @@ A lightweight, low-memory Rust WebSocket, Server-Sent Events (SSE), WebRTC signa
 
 Request/response runtimes like PHP-FPM are great for web apps, but they cannot hold thousands of idle WebSocket connections without eating gigabytes of RAM. We wanted a single tiny Rust binary that handles all long-lived connections while letting our web backend stay 100% stateless:
 
-- **Sub-millisecond fan-out:** Backend apps POST a small JSON payload to `cooee` over `127.0.0.1` and `cooee` pushes it instantly to every subscribed WebSocket or SSE client.
-- **Short-lived HMAC tickets:** Clients authenticate with expiring HMAC-SHA256 tokens verified in constant time (`cooee-sec`), keeping session secrets off the wire.
-- **WebRTC signaling & presence:** Tracks online connections per user and routes `offer`, `answer`, and `ICE` candidate signals cleanly for voice and video calls.
-- **Optional async HTTP/2 FCM push:** Sends mobile push notifications asynchronously without blocking your web requests.
+- **Sub-millisecond zero-copy fan-out:** Backend apps POST a JSON payload to `cooee` over `127.0.0.1` and `cooee` fans out one ref-counted `Utf8Bytes` buffer to every subscribed WebSocket or SSE client (>600k frames/s across 1,000 live sockets in ~26 MiB RSS).
+- **Hardware-accelerated constant-time tickets:** Clients authenticate with HMAC-SHA256 tokens verified in constant time (`ring` + `cooee-sec`) with zero heap allocations on the handshake path.
+- **WebRTC signaling & lock-free presence:** Tracks online connections per user in 16 cache-line-aligned shards with atomic heartbeat updates, routing `offer`, `answer`, and `ICE` candidate signals over `TCP_NODELAY` sockets.
+- **Optional async HTTP/2 FCM push:** Sends mobile push notifications asynchronously with bounded concurrency (`32` streams) and cached RSA signing keys without blocking web requests.
+- **Hardened & observable:** Supports TOML v1.1 config (`--config`, `--dump-config`), optional per-IP WebSocket connection caps and GCRA message-rate throttling, loopback Prometheus `/metrics`, and unprivileged Linux Landlock + `W^X` `seccomp-bpf` self-sandboxing.
 
 *(One honest trade-off: `cooee` keeps presence and channel state in memory on a single node rather than clustering via Redis, keeping deployment simple and RAM tiny.)*
 

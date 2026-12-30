@@ -10,20 +10,27 @@ name = "cooee"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "0.7", features = ["ws"] }
+axum = { version = "0.8", features = ["ws"] }
+cooee-sandbox = { path = "crates/cooee-sandbox" }
 cooee-sec = { path = "crates/cooee-sec", default-features = false, features = ["ct"] }
 futures-util = "0.3"
-hex = "0.4"
-hmac = "0.12"
+itoa = "1"
 jsonwebtoken = "9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+serde_json = { version = "1", features = ["raw_value"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs"] }
+toml = "1"
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 strip = true
+
+[profile.release-dist]
+inherits = "release"
+lto = "fat"
