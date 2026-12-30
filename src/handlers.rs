@@ -114,6 +114,18 @@ pub async fn presence_handler(
     Path(target_uid): Path<i64>,
 ) -> impl IntoResponse {
     let snap = state.presence.snapshot(target_uid, state.elapsed_ms());
+    let mut surfaces = serde_json::Map::with_capacity(snap.surfaces.len());
+    for entry in &snap.surfaces {
+        surfaces.insert(
+            entry.surface.as_str().to_string(),
+            json!({
+                "online": entry.online,
+                "active": entry.active,
+                "online_secs": entry.online_secs,
+                "connections": entry.connections,
+            }),
+        );
+    }
     Json(json!({
         "ok": true,
         "user_id": target_uid,
@@ -122,6 +134,7 @@ pub async fn presence_handler(
         "web_online_secs": snap.web_online_secs,
         "android_online": snap.android_online,
         "active_connections": snap.active_connections,
+        "surfaces": surfaces,
     }))
 }
 
@@ -667,7 +680,7 @@ pub async fn ws_handler(
     // Keep per-connection buffers tight: incoming client frames are tiny JSON control messages
     // (<1 KiB), whereas tungstenite's 128 KiB default read buffer wastes ~64 MiB per 500 sockets.
     ws.read_buffer_size(4096)
-        .write_buffer_size(4096)
+        .write_buffer_size(8192)
         .max_write_buffer_size(64 * 1024)
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
@@ -685,7 +698,7 @@ pub async fn ws_handler(
 }
 
 /// Max queued broadcast frames coalesced into one `flush()` syscall during bursts.
-const WS_FLUSH_BATCH: usize = 16;
+const WS_FLUSH_BATCH: usize = 32;
 
 /// Sends the first broadcast item and drains up to `WS_FLUSH_BATCH - 1` immediately queued frames
 /// from `rx` into the socket buffer before issuing a single `flush()` syscall.

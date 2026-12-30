@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "cooee"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "cooee-sandbox",
@@ -157,6 +157,7 @@ dependencies = [
  "socket2",
  "subtle",
  "tokio",
+ "tokio-tungstenite",
  "toml",
 ]
 

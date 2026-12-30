@@ -4,7 +4,7 @@ A lightweight, low-memory Rust WebSocket, Server-Sent Events (SSE), WebRTC signa
 
 `cooee` sits behind `dropbear-httpd` or Apache 2.4, holds open client WebSocket and SSE connections in a few megabytes of RAM, authenticates clients with short-lived HMAC-SHA256 tickets, and fans out real-time chat messages, presence events, and WebRTC call signals in under 1 ms.
 
-**Current status:** Pre-1.0 (`v0.1.1`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+**Current status:** Pre-1.0 (`v0.1.2`) | **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 [Install](INSTALL.md) | [Benchmarks](BENCHMARKS.md) | [Testing](TESTING.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2 (2026-12-30)
+
+### Added
+- Generic client surface tags (`web`, `android`, `ios`, `desktop`, `cli`, and sanitized custom `[a-z0-9_-]` tags up to 24 chars) exposed via the additive `surfaces` map in `GET /internal/presence/{user_id}` alongside existing `web_online` and `android_online` fields.
+- Reproducible 1,000-client WebSocket fan-out and presence contention benchmark harness in `examples/bench.rs`.
+
+### Changed
+- Tuned single-task WebSocket burst coalescing from `16` frames / `4 KiB` write buffer to `32` frames / `8 KiB` after empirical sweep (`659k` to `671k frames/s` and tighter WS `ping` P99 at `1.85` to `2.01 ms` with zero idle RSS increase).
+
 ## v0.1.1 (2026-12-30)
 
 ### Added

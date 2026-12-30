@@ -246,25 +246,64 @@ impl ChannelHub {
     }
 }
 
-/// Compact 1-byte client surface discriminant (replaces heap-allocated `String` per connection).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Max byte length accepted for a custom client surface tag (`[a-z0-9_-]`).
+const MAX_CUSTOM_SURFACE_LEN: usize = 24;
+
+/// Client surface tag: zero heap allocation for common clients, bounded sanitized `Custom`
+/// (`[a-z0-9_-]`, max 24 chars) for arbitrary integrations.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Surface {
-    Unknown = 0,
-    Web = 1,
-    Android = 2,
+    Unknown,
+    Web,
+    Android,
+    Ios,
+    Desktop,
+    Cli,
+    Custom(Box<str>),
 }
 
 impl Surface {
     #[inline]
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+            return Self::Unknown;
+        }
         if trimmed.eq_ignore_ascii_case("web") {
-            Self::Web
-        } else if trimmed.eq_ignore_ascii_case("android") {
-            Self::Android
-        } else {
-            Self::Unknown
+            return Self::Web;
+        }
+        if trimmed.eq_ignore_ascii_case("android") {
+            return Self::Android;
+        }
+        if trimmed.eq_ignore_ascii_case("ios") {
+            return Self::Ios;
+        }
+        if trimmed.eq_ignore_ascii_case("desktop") {
+            return Self::Desktop;
+        }
+        if trimmed.eq_ignore_ascii_case("cli") {
+            return Self::Cli;
+        }
+        if trimmed.len() <= MAX_CUSTOM_SURFACE_LEN
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Self::Custom(trimmed.to_ascii_lowercase().into_boxed_str());
+        }
+        Self::Unknown
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Web => "web",
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Desktop => "desktop",
+            Self::Cli => "cli",
+            Self::Custom(s) => s,
         }
     }
 }
@@ -324,14 +363,25 @@ impl ConnPresenceSlot {
     }
 }
 
-/// Aggregated presence view for a single `user_id`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Per-surface aggregated presence stats for a single user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfacePresence {
+    pub surface: Surface,
+    pub online: bool,
+    pub active: bool,
+    pub online_secs: u64,
+    pub connections: usize,
+}
+
+/// Aggregated presence view for a single `user_id` (legacy top-level fields + generic `surfaces`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenceSnapshot {
     pub web_online: bool,
     pub web_active: bool,
     pub web_online_secs: u64,
     pub android_online: bool,
     pub active_connections: usize,
+    pub surfaces: Vec<SurfacePresence>,
 }
 
 type PresenceShard = RwLock<HashMap<i64, Vec<Arc<ConnPresenceSlot>>, FastBuildHasher>>;
@@ -379,6 +429,7 @@ impl PresenceStore {
                 web_online_secs: 0,
                 android_online: false,
                 active_connections: 0,
+                surfaces: Vec::new(),
             };
         };
 
@@ -386,24 +437,45 @@ impl PresenceStore {
         let mut web_active = false;
         let mut web_online_secs: u64 = 0;
         let mut android_online = false;
+        let mut surfaces: Vec<SurfacePresence> = Vec::with_capacity(list.len().min(4));
 
         for slot in list {
+            let dur_secs = now_ms.saturating_sub(slot.connected_at_ms) / 1000;
+            let (is_active, last_active_ms) = slot.load_state();
+            let slot_active = is_active && now_ms.saturating_sub(last_active_ms) <= 300_000;
+
             match slot.surface {
                 Surface::Web => {
                     web_online = true;
-                    let dur_secs = now_ms.saturating_sub(slot.connected_at_ms) / 1000;
                     if dur_secs > web_online_secs {
                         web_online_secs = dur_secs;
                     }
-                    let (is_active, last_active_ms) = slot.load_state();
-                    if is_active && now_ms.saturating_sub(last_active_ms) <= 300_000 {
+                    if slot_active {
                         web_active = true;
                     }
                 }
                 Surface::Android => {
                     android_online = true;
                 }
-                Surface::Unknown => {}
+                _ => {}
+            }
+
+            if let Some(entry) = surfaces.iter_mut().find(|e| e.surface == slot.surface) {
+                entry.connections += 1;
+                if dur_secs > entry.online_secs {
+                    entry.online_secs = dur_secs;
+                }
+                if slot_active {
+                    entry.active = true;
+                }
+            } else {
+                surfaces.push(SurfacePresence {
+                    surface: slot.surface.clone(),
+                    online: true,
+                    active: slot_active,
+                    online_secs: dur_secs,
+                    connections: 1,
+                });
             }
         }
 
@@ -413,6 +485,7 @@ impl PresenceStore {
             web_online_secs,
             android_online,
             active_connections: list.len(),
+            surfaces,
         }
     }
 }

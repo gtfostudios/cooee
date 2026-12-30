@@ -348,15 +348,47 @@ mod tests {
         let st = test_state();
         let slot1 = Arc::new(ConnPresenceSlot::new(1, Surface::Web, 1_000));
         let slot2 = Arc::new(ConnPresenceSlot::new(2, Surface::Android, 2_000));
+        let slot3 = Arc::new(ConnPresenceSlot::new(3, Surface::parse("iOS"), 3_000));
+        let slot4 = Arc::new(ConnPresenceSlot::new(
+            4,
+            Surface::parse("kiosk_lobby-1"),
+            4_000,
+        ));
         st.presence.insert(55, slot1.clone());
         st.presence.insert(55, slot2.clone());
+        st.presence.insert(55, slot3.clone());
+        st.presence.insert(55, slot4.clone());
+
+        // Sanitization rejects oversized or unsafe custom surface names.
+        assert_eq!(Surface::parse("Desktop"), Surface::Desktop);
+        assert_eq!(Surface::parse("cli"), Surface::Cli);
+        assert_eq!(Surface::parse("bad/surface!"), Surface::Unknown);
+        assert_eq!(
+            Surface::parse("this_surface_name_is_way_too_long_to_accept"),
+            Surface::Unknown
+        );
 
         let snap = st.presence.snapshot(55, 11_000);
         assert!(snap.web_online);
         assert!(snap.web_active);
         assert_eq!(snap.web_online_secs, 10);
         assert!(snap.android_online);
-        assert_eq!(snap.active_connections, 2);
+        assert_eq!(snap.active_connections, 4);
+        assert_eq!(snap.surfaces.len(), 4);
+        let ios = snap
+            .surfaces
+            .iter()
+            .find(|s| s.surface == Surface::Ios)
+            .expect("ios surface present");
+        assert!(ios.online && ios.active);
+        assert_eq!(ios.online_secs, 8);
+        assert_eq!(ios.connections, 1);
+        let custom = snap
+            .surfaces
+            .iter()
+            .find(|s| s.surface.as_str() == "kiosk_lobby-1")
+            .expect("custom surface present");
+        assert_eq!(custom.online_secs, 7);
 
         slot1.update_activity(Some(false), 12_000);
         let snap2 = st.presence.snapshot(55, 12_000);
@@ -372,8 +404,11 @@ mod tests {
 
         st.presence.remove(55, 1);
         st.presence.remove(55, 2);
+        st.presence.remove(55, 3);
+        st.presence.remove(55, 4);
         let empty = st.presence.snapshot(55, 701_000);
         assert_eq!(empty.active_connections, 0);
+        assert!(empty.surfaces.is_empty());
         assert!(!empty.web_online);
         assert!(!empty.android_online);
     }
@@ -550,6 +585,15 @@ mod tests {
         assert_eq!(health["config_reloads"], 0);
         assert_eq!(health["sandbox_landlock_abi"], 0);
 
+        // Insert a custom + built-in surface slot to verify the E2E `surfaces` map shape.
+        let now_ms = st.elapsed_ms();
+        st.presence
+            .insert(77, Arc::new(ConnPresenceSlot::new(1, Surface::Ios, now_ms)));
+        st.presence.insert(
+            77,
+            Arc::new(ConnPresenceSlot::new(2, Surface::parse("bot_ops"), now_ms)),
+        );
+
         let pres: serde_json::Value = client
             .get(format!("http://{}/internal/presence/77", addr))
             .send()
@@ -560,7 +604,12 @@ mod tests {
             .unwrap();
         assert_eq!(pres["ok"], true);
         assert_eq!(pres["user_id"], 77);
-        assert_eq!(pres["active_connections"], 0);
+        assert_eq!(pres["active_connections"], 2);
+        assert_eq!(pres["web_online"], false);
+        assert_eq!(pres["surfaces"]["ios"]["online"], true);
+        assert_eq!(pres["surfaces"]["ios"]["connections"], 1);
+        assert_eq!(pres["surfaces"]["bot_ops"]["online"], true);
+        assert_eq!(pres["surfaces"]["bot_ops"]["connections"], 1);
 
         let unauth = client
             .post(format!("http://{}/broadcast", addr))
